@@ -2,55 +2,83 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/ad_ids.dart';
-import '../l10n/l10n.dart';
+import 'ad_policy_guard.dart';
 import 'premium_service.dart';
 
 enum AdEvent { loaded, failed, clicked, dismissed }
+
 typedef AdCallback = void Function(AdEvent event);
 
-/// Production AdMob manager supporting Interstitial, Rewarded, Rewarded Interstitial, and App Open ads.
-/// Enforces frequency caps, UMP consent flow, and automatic premium subscriber suppression.
+/// Production AdMob manager supporting Interstitial (natural-break only),
+/// opt-in Rewarded, and warm-resume (>=4h away) App Open ads.
+///
+/// Enforces navigation-safe frequency caps via [AdPolicyGuard], UMP consent
+/// flow, and automatic premium subscriber suppression.
 class AdService {
   static bool _initialized = false;
-  static bool _firstResumeIgnored = false;
-  static bool _rewardedInterstitialOfferedThisSession = false;
+  static AdPolicyGuard _guard = AdPolicyGuard();
+  static int _interstitialShowRequests = 0;
 
   static InterstitialAd? _interstitialAd;
   static RewardedAd? _rewardedAd;
-  static RewardedInterstitialAd? _rewardedInterstitialAd;
   static AppOpenAd? _appOpenAd;
+  static DateTime? _appOpenLoadedAt;
 
   static bool _isInterstitialLoading = false;
   static bool _isRewardedLoading = false;
-  static bool _isRewardedInterstitialLoading = false;
   static bool _isAppOpenLoading = false;
 
   static int _interstitialRetryCount = 0;
   static int _rewardedRetryCount = 0;
-  static int _rewardedInterstitialRetryCount = 0;
   static int _appOpenRetryCount = 0;
 
-  static DateTime? _lastInterstitialShown;
-  static DateTime? _lastAppOpenShown;
-
-  static const Duration minInterstitialInterval = Duration(minutes: 3);
-  static const Duration minAppOpenInterval = Duration(hours: 4);
+  static const Duration minInterstitialInterval =
+      AdPolicyGuard.minInterstitialInterval;
+  static const Duration minAppOpenInterval = AdPolicyGuard.minAppOpenInterval;
+  static const Duration minAppOpenAwayDuration =
+      AdPolicyGuard.minAppOpenAwayDuration;
   static const String _prefLastAppOpenKey = 'hucrem_ad_last_app_open_ms';
 
-  static bool get isSupported => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+  static bool get isSupported =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
   static bool get isReady => _initialized;
+
+  @visibleForTesting
+  static AdPolicyGuard get policyGuard => _guard;
+
+  @visibleForTesting
+  static int get interstitialShowRequestsForTesting =>
+      _interstitialShowRequests;
+
+  @visibleForTesting
+  static void resetForTesting({DateTime Function()? clock}) {
+    _initialized = false;
+    _guard = AdPolicyGuard(clock: clock);
+    _interstitialShowRequests = 0;
+    _interstitialAd = null;
+    _rewardedAd = null;
+    _appOpenAd = null;
+    _appOpenLoadedAt = null;
+    _isInterstitialLoading = false;
+    _isRewardedLoading = false;
+    _isAppOpenLoading = false;
+    _interstitialRetryCount = 0;
+    _rewardedRetryCount = 0;
+    _appOpenRetryCount = 0;
+  }
 
   static Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
 
     if (!isSupported) {
-      if (kDebugMode) debugPrint('[AdService] Mobile ads unsupported on this platform');
+      if (kDebugMode) {
+        debugPrint('[AdService] Mobile ads unsupported on this platform');
+      }
       return;
     }
 
@@ -58,7 +86,9 @@ class AdService {
       final prefs = await SharedPreferences.getInstance();
       final lastMs = prefs.getInt(_prefLastAppOpenKey);
       if (lastMs != null && lastMs > 0) {
-        _lastAppOpenShown = DateTime.fromMillisecondsSinceEpoch(lastMs);
+        _guard.restoreLastAppOpen(
+          DateTime.fromMillisecondsSinceEpoch(lastMs),
+        );
       }
     } catch (_) {}
 
@@ -85,7 +115,8 @@ class AdService {
         },
       );
 
-      await completer.future.timeout(const Duration(seconds: 4), onTimeout: () {});
+      await completer.future
+          .timeout(const Duration(seconds: 4), onTimeout: () {});
 
       await MobileAds.instance.initialize();
 
@@ -93,7 +124,6 @@ class AdService {
       if (!isPrem) {
         preloadInterstitial();
         preloadRewarded();
-        preloadRewardedInterstitial();
         preloadAppOpen();
       }
     } catch (e) {
@@ -109,8 +139,21 @@ class AdService {
     }
   }
 
+  /// Must be called after a task completes and its result has been rendered on
+  /// screen (never while a loading spinner is blocking the UI).
+  static void recordTaskCompleted() {
+    _guard.recordTaskCompleted();
+  }
+
+  /// Must be called when the app enters the background (`paused` / `hidden`).
+  static void onAppBackgrounded() {
+    _guard.onAppBackgrounded();
+  }
+
   static void preloadInterstitial() {
-    if (!isSupported || _isInterstitialLoading || _interstitialAd != null) return;
+    if (!isSupported || _isInterstitialLoading || _interstitialAd != null) {
+      return;
+    }
     _isInterstitialLoading = true;
     try {
       InterstitialAd.load(
@@ -121,23 +164,11 @@ class AdService {
             _interstitialAd = ad;
             _isInterstitialLoading = false;
             _interstitialRetryCount = 0;
-            ad.fullScreenContentCallback = FullScreenContentCallback(
-              onAdDismissedFullScreenContent: (ad) {
-                ad.dispose();
-                _interstitialAd = null;
-                preloadInterstitial();
-              },
-              onAdFailedToShowFullScreenContent: (ad, error) {
-                ad.dispose();
-                _interstitialAd = null;
-                preloadInterstitial();
-              },
-            );
           },
           onAdFailedToLoad: (error) {
             _interstitialAd = null;
             _isInterstitialLoading = false;
-            _scheduleRetry(() => preloadInterstitial(), ++_interstitialRetryCount);
+            _scheduleRetry(preloadInterstitial, ++_interstitialRetryCount);
           },
         ),
       );
@@ -158,65 +189,16 @@ class AdService {
             _rewardedAd = ad;
             _isRewardedLoading = false;
             _rewardedRetryCount = 0;
-            ad.fullScreenContentCallback = FullScreenContentCallback(
-              onAdDismissedFullScreenContent: (ad) {
-                ad.dispose();
-                _rewardedAd = null;
-                preloadRewarded();
-              },
-              onAdFailedToShowFullScreenContent: (ad, error) {
-                ad.dispose();
-                _rewardedAd = null;
-                preloadRewarded();
-              },
-            );
           },
           onAdFailedToLoad: (error) {
             _rewardedAd = null;
             _isRewardedLoading = false;
-            _scheduleRetry(() => preloadRewarded(), ++_rewardedRetryCount);
+            _scheduleRetry(preloadRewarded, ++_rewardedRetryCount);
           },
         ),
       );
     } catch (_) {
       _isRewardedLoading = false;
-    }
-  }
-
-  static void preloadRewardedInterstitial() {
-    if (!isSupported || _isRewardedInterstitialLoading || _rewardedInterstitialAd != null) return;
-    _isRewardedInterstitialLoading = true;
-    try {
-      RewardedInterstitialAd.load(
-        adUnitId: AdIds.rewardedInterstitialId,
-        request: const AdRequest(),
-        rewardedInterstitialAdLoadCallback: RewardedInterstitialAdLoadCallback(
-          onAdLoaded: (ad) {
-            _rewardedInterstitialAd = ad;
-            _isRewardedInterstitialLoading = false;
-            _rewardedInterstitialRetryCount = 0;
-            ad.fullScreenContentCallback = FullScreenContentCallback(
-              onAdDismissedFullScreenContent: (ad) {
-                ad.dispose();
-                _rewardedInterstitialAd = null;
-                preloadRewardedInterstitial();
-              },
-              onAdFailedToShowFullScreenContent: (ad, error) {
-                ad.dispose();
-                _rewardedInterstitialAd = null;
-                preloadRewardedInterstitial();
-              },
-            );
-          },
-          onAdFailedToLoad: (error) {
-            _rewardedInterstitialAd = null;
-            _isRewardedInterstitialLoading = false;
-            _scheduleRetry(() => preloadRewardedInterstitial(), ++_rewardedInterstitialRetryCount);
-          },
-        ),
-      );
-    } catch (_) {
-      _isRewardedInterstitialLoading = false;
     }
   }
 
@@ -230,25 +212,15 @@ class AdService {
         adLoadCallback: AppOpenAdLoadCallback(
           onAdLoaded: (ad) {
             _appOpenAd = ad;
+            _appOpenLoadedAt = DateTime.now();
             _isAppOpenLoading = false;
             _appOpenRetryCount = 0;
-            ad.fullScreenContentCallback = FullScreenContentCallback(
-              onAdDismissedFullScreenContent: (ad) {
-                ad.dispose();
-                _appOpenAd = null;
-                preloadAppOpen();
-              },
-              onAdFailedToShowFullScreenContent: (ad, error) {
-                ad.dispose();
-                _appOpenAd = null;
-                preloadAppOpen();
-              },
-            );
           },
           onAdFailedToLoad: (error) {
             _appOpenAd = null;
+            _appOpenLoadedAt = null;
             _isAppOpenLoading = false;
-            _scheduleRetry(() => preloadAppOpen(), ++_appOpenRetryCount);
+            _scheduleRetry(preloadAppOpen, ++_appOpenRetryCount);
           },
         ),
       );
@@ -263,142 +235,191 @@ class AdService {
     Timer(Duration(seconds: delaySeconds), callback);
   }
 
-  static Future<bool> showInterstitial({AdCallback? onEvent}) async {
+  /// Shows an interstitial strictly at a natural break (after a completed task
+  /// result has been shown and the user tapped a clearly separate action).
+  static Future<bool> showInterstitialAtNaturalBreak({
+    AdCallback? onEvent,
+  }) async {
+    _interstitialShowRequests++;
     if (!isSupported) {
+      _guard.markNaturalBreakConsumed();
       onEvent?.call(AdEvent.dismissed);
       return false;
     }
     try {
-      if (await isPremium()) {
+      final prem = await isPremium();
+      if (!_guard.canShowInterstitial(isPremium: prem, isNaturalBreak: true)) {
+        _guard.markNaturalBreakConsumed();
         onEvent?.call(AdEvent.dismissed);
         return false;
       }
-      final now = DateTime.now();
-      if (_lastInterstitialShown != null && now.difference(_lastInterstitialShown!) < minInterstitialInterval) {
-        onEvent?.call(AdEvent.dismissed);
-        return false;
-      }
+
       final ad = _interstitialAd;
       if (ad == null) {
+        _guard.markNaturalBreakConsumed();
         preloadInterstitial();
         onEvent?.call(AdEvent.failed);
         return false;
       }
 
-      _lastInterstitialShown = now;
       _interstitialAd = null;
+      _guard.onInterstitialShown();
+
+      final completer = Completer<bool>();
+      ad.fullScreenContentCallback = FullScreenContentCallback(
+        onAdDismissedFullScreenContent: (ad) {
+          ad.dispose();
+          _guard.onFullScreenAdDismissed();
+          preloadInterstitial();
+          onEvent?.call(AdEvent.dismissed);
+          if (!completer.isCompleted) completer.complete(true);
+        },
+        onAdFailedToShowFullScreenContent: (ad, error) {
+          ad.dispose();
+          _guard.onFullScreenAdFailedToShow();
+          _scheduleRetry(preloadInterstitial, ++_interstitialRetryCount);
+          onEvent?.call(AdEvent.failed);
+          if (!completer.isCompleted) completer.complete(false);
+        },
+      );
+
       ad.show();
       onEvent?.call(AdEvent.loaded);
-      return true;
+      return await completer.future.timeout(
+        const Duration(seconds: 60),
+        onTimeout: () {
+          _guard.onFullScreenAdDismissed();
+          return true;
+        },
+      );
     } catch (_) {
+      _guard.onFullScreenAdFailedToShow();
       onEvent?.call(AdEvent.failed);
       return false;
     }
   }
 
-  static Future<bool> showRewarded({required VoidCallback onReward, AdCallback? onEvent}) async {
-    if (!isSupported) {
+  /// Backward-compatible alias enforcing the same natural-break policy guard.
+  static Future<bool> showInterstitial({AdCallback? onEvent}) {
+    return showInterstitialAtNaturalBreak(onEvent: onEvent);
+  }
+
+  /// Strictly opt-in rewarded ad triggered only when the user explicitly chooses
+  /// to watch an ad for an extra use.
+  static Future<bool> showRewarded({
+    required VoidCallback onReward,
+    AdCallback? onEvent,
+  }) async {
+    if (!isSupported || !_guard.canShowRewarded()) {
       onEvent?.call(AdEvent.failed);
       return false;
     }
     try {
-      if (_rewardedAd != null) {
-        final ad = _rewardedAd!;
-        _rewardedAd = null;
-        ad.show(onUserEarnedReward: (adView, reward) {
-          onReward();
-          onEvent?.call(AdEvent.dismissed);
-        });
-        onEvent?.call(AdEvent.loaded);
-        return true;
-      } else if (_rewardedInterstitialAd != null) {
-        final ad = _rewardedInterstitialAd!;
-        _rewardedInterstitialAd = null;
-        ad.show(onUserEarnedReward: (adView, reward) {
-          onReward();
-          onEvent?.call(AdEvent.dismissed);
-        });
-        onEvent?.call(AdEvent.loaded);
-        return true;
-      } else {
+      final ad = _rewardedAd;
+      if (ad == null) {
         preloadRewarded();
-        preloadRewardedInterstitial();
         onEvent?.call(AdEvent.failed);
         return false;
       }
+
+      _rewardedAd = null;
+      _guard.onRewardedShown();
+
+      ad.fullScreenContentCallback = FullScreenContentCallback(
+        onAdDismissedFullScreenContent: (ad) {
+          ad.dispose();
+          _guard.onFullScreenAdDismissed();
+          preloadRewarded();
+          onEvent?.call(AdEvent.dismissed);
+        },
+        onAdFailedToShowFullScreenContent: (ad, error) {
+          ad.dispose();
+          _guard.onFullScreenAdFailedToShow();
+          _scheduleRetry(preloadRewarded, ++_rewardedRetryCount);
+          onEvent?.call(AdEvent.failed);
+        },
+      );
+
+      ad.show(
+        onUserEarnedReward: (adView, reward) {
+          onReward();
+        },
+      );
+      onEvent?.call(AdEvent.loaded);
+      return true;
     } catch (_) {
+      _guard.onFullScreenAdFailedToShow();
       onEvent?.call(AdEvent.failed);
       return false;
     }
   }
 
-  static Future<void> offerRewardedInterstitial(BuildContext context, {required VoidCallback onReward}) async {
-    if (_rewardedInterstitialOfferedThisSession) return;
-    _rewardedInterstitialOfferedThisSession = true;
-
-    if (!isSupported || await isPremium()) return;
-    if (_rewardedInterstitialAd == null && _rewardedAd == null) {
-      preloadRewardedInterstitial();
-      return;
-    }
-
-    if (!context.mounted) return;
-    final accept = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF161B22),
-        title: Text(L10n.tr('supportUsWithAd'), style: const TextStyle(color: Colors.white)),
-        content: Text(L10n.tr('watchAdForFreeUse'), style: const TextStyle(color: Color(0xFF8B949E))),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text(L10n.tr('noThanks'), style: const TextStyle(color: Color(0xFF8B949E))),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF58A6FF)),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(L10n.tr('watchAd'), style: const TextStyle(color: Colors.white)),
-          ),
-        ],
-      ),
-    );
-
-    if (accept == true) {
-      await showRewarded(onReward: onReward);
-    }
-  }
-
+  /// Shows an App Open ad only on a warm resume after the user has been away
+  /// for at least 4 hours (never on cold start, never after short switches,
+  /// share-sheet returns, or closing another full-screen ad).
   static Future<bool> showAppOpenOnResume() async {
-    if (!_firstResumeIgnored) {
-      _firstResumeIgnored = true;
-      preloadAppOpen();
+    if (!isSupported) {
+      _guard.evaluateAppOpenOnResume(isPremium: true);
       return false;
     }
-    if (!isSupported) return false;
     try {
-      if (await isPremium()) return false;
-      final now = DateTime.now();
-      if (_lastAppOpenShown != null && now.difference(_lastAppOpenShown!) < minAppOpenInterval) {
+      final prem = await isPremium();
+      final loadedAt = _appOpenLoadedAt;
+      final allowed = _guard.evaluateAppOpenOnResume(
+        isPremium: prem,
+        adLoadedAt: loadedAt,
+      );
+
+      if (!allowed) {
+        // Dispose stale cached app-open ads (>=4h old) and refresh silently.
+        if (_appOpenAd != null &&
+            loadedAt != null &&
+            DateTime.now().difference(loadedAt) >=
+                AdPolicyGuard.appOpenMaxCacheAge) {
+          _appOpenAd!.dispose();
+          _appOpenAd = null;
+          _appOpenLoadedAt = null;
+          if (!prem) preloadAppOpen();
+        }
         return false;
       }
+
       final ad = _appOpenAd;
       if (ad == null) {
         preloadAppOpen();
         return false;
       }
 
-      _lastAppOpenShown = now;
+      _appOpenAd = null;
+      _appOpenLoadedAt = null;
+      _guard.onAppOpenShown();
+
       try {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setInt(_prefLastAppOpenKey, now.millisecondsSinceEpoch);
+        await prefs.setInt(
+          _prefLastAppOpenKey,
+          (_guard.lastAppOpenShown ?? DateTime.now()).millisecondsSinceEpoch,
+        );
       } catch (_) {}
 
-      _appOpenAd = null;
+      ad.fullScreenContentCallback = FullScreenContentCallback(
+        onAdDismissedFullScreenContent: (ad) {
+          ad.dispose();
+          _guard.onFullScreenAdDismissed();
+          preloadAppOpen();
+        },
+        onAdFailedToShowFullScreenContent: (ad, error) {
+          ad.dispose();
+          _guard.onFullScreenAdFailedToShow();
+          _scheduleRetry(preloadAppOpen, ++_appOpenRetryCount);
+        },
+      );
+
       ad.show();
       return true;
     } catch (_) {
+      _guard.onFullScreenAdFailedToShow();
       return false;
     }
   }
-
 }

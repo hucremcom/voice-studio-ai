@@ -42,7 +42,9 @@ class DashboardScreen extends StatefulWidget {
 class _DashboardScreenState extends State<DashboardScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      AdService.onAppBackgrounded();
+    } else if (state == AppLifecycleState.resumed) {
       AdService.showAppOpenOnResume();
     }
   }

@@ -17,16 +17,25 @@ const _kAccent = Color(0xFF58A6FF);
 const _kGreen = Color(0xFF238636);
 const _kMuted = Color(0xFF8B949E);
 
+typedef SynthesizeSpeechFn = Future<String> Function({
+  required String text,
+  required VoiceInfo voice,
+  required double speed,
+  void Function(String status)? onProgress,
+});
+
 class ToolRunScreen extends StatefulWidget {
   final ToolContract tool;
   final ToolVariant variant;
   final Map<String, dynamic> params;
+  final SynthesizeSpeechFn? synthesizeOverride;
 
   const ToolRunScreen({
     super.key,
     required this.tool,
     required this.variant,
     required this.params,
+    this.synthesizeOverride,
   });
 
   @override
@@ -141,7 +150,8 @@ class _ToolRunScreenState extends State<ToolRunScreen> {
     });
 
     try {
-      final wavPath = await _ttsService.synthesize(
+      final synthesize = widget.synthesizeOverride ?? _ttsService.synthesize;
+      final wavPath = await synthesize(
         text: text,
         voice: _selectedVoice,
         speed: _speed,
@@ -155,29 +165,27 @@ class _ToolRunScreenState extends State<ToolRunScreen> {
       final file = File(wavPath);
       final size = await file.length();
 
-      if (mounted) {
-        setState(() {
-          _outputPath = wavPath;
-          _outputSize = size;
-          _progressText = '';
-          _loading = false;
-        });
+      if (!mounted) return;
+      setState(() {
+        _outputPath = wavPath;
+        _outputSize = size;
+        _progressText = '';
+        _loading = false;
+      });
 
-        // Add to history
-        await _history.addEntry(HistoryEntry(
-          id: DateTime.now().millisecondsSinceEpoch.toString(),
-          toolId: widget.tool.id,
-          variantId: _selectedVoice.id,
-          inputLabel: text.length > 50 ? '${text.substring(0, 50)}...' : text,
-          outputLabel: wavPath.split(Platform.pathSeparator).last,
-          params: {'voice': _selectedVoice.id, 'speed': _speed},
-          filePath: wavPath,
-          fileSize: size,
-        ));
+      // Add to history
+      await _history.addEntry(HistoryEntry(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        toolId: widget.tool.id,
+        variantId: _selectedVoice.id,
+        inputLabel: text.length > 50 ? '${text.substring(0, 50)}...' : text,
+        outputLabel: wavPath.split(Platform.pathSeparator).last,
+        params: {'voice': _selectedVoice.id, 'speed': _speed},
+        filePath: wavPath,
+        fileSize: size,
+      ));
 
-        // Interstitial ad trigger
-        AdService.showInterstitial();
-      }
+      AdService.recordTaskCompleted();
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -189,6 +197,25 @@ class _ToolRunScreenState extends State<ToolRunScreen> {
         });
       }
     }
+  }
+
+  Future<void> _startNewSynthesis() async {
+    if (_loading || _outputPath == null) return;
+    if (_isPlaying) {
+      await _player.stop();
+    }
+    if (!mounted) return;
+    setState(() {
+      _outputPath = null;
+      _outputSize = null;
+      _isPlaying = false;
+      _duration = Duration.zero;
+      _position = Duration.zero;
+      _progressText = '';
+      _errorMessage = null;
+      _textController.clear();
+    });
+    await AdService.showInterstitialAtNaturalBreak();
   }
 
   Future<void> _togglePlay() async {
@@ -559,6 +586,22 @@ class _ToolRunScreenState extends State<ToolRunScreen> {
                       ],
                     ),
                   ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  key: const Key('new_synthesis_button'),
+                  onPressed: _loading ? null : _startNewSynthesis,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(isTr ? 'Yeni Seslendirme' : 'New Synthesis'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    side: const BorderSide(color: _kBorder),
+                    minimumSize: const Size(double.infinity, 48),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
                 ),
               ),
             ],

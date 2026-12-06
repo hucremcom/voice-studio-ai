@@ -1,7 +1,7 @@
 name: clone
 description: "Voice Studio AI - Offline Voice Studio"
 publish_to: 'none'
-version: 1.0.1+4
+version: 1.0.1+5
 environment:
   sdk: ^3.11.5
 dependencies:
