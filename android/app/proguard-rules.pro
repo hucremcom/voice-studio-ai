@@ -1,0 +1,2 @@
+-keep class com.hucrem.** { *; }
+-dontwarn com.hucrem.**
